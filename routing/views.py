@@ -178,4 +178,6 @@ class RouteMapPreviewView(APIView):
   </script>
 </body>
 </html>"""
-        return HttpResponse(html, content_type="text/html; charset=utf-8")
+        response = HttpResponse(html, content_type="text/html; charset=utf-8")
+        response["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
