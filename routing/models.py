@@ -1,4 +1,7 @@
+from decimal import Decimal
+
 from django.db import models
+from django.db.models import Q
 
 
 class FuelStation(models.Model):
@@ -33,6 +36,26 @@ class FuelStation(models.Model):
         indexes = [
             models.Index(fields=["city", "state"], name="idx_station_city_state"),
             models.Index(fields=["latitude", "longitude"], name="idx_station_lat_lon"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(retail_price__gt=Decimal("0")),
+                name="chk_station_price_positive",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(latitude__isnull=True, longitude__isnull=True)
+                    | Q(
+                        latitude__isnull=False,
+                        longitude__isnull=False,
+                        latitude__gte=-90.0,
+                        latitude__lte=90.0,
+                        longitude__gte=-180.0,
+                        longitude__lte=180.0,
+                    )
+                ),
+                name="chk_station_coords_valid_pair",
+            ),
         ]
 
     def __str__(self) -> str:
