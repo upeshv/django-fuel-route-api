@@ -1,0 +1,69 @@
+{
+  "info": {
+    "name": "Fuel Route API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:8000"
+    }
+  ],
+  "item": [
+    {
+      "name": "Health Check",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/api/v1/health/"
+      }
+    },
+    {
+      "name": "Optimal Route (POST NY -> LA)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"start\": \"New York, NY\",\n  \"finish\": \"Los Angeles, CA\"\n}"
+        },
+        "url": "{{base_url}}/api/v1/route/"
+      }
+    },
+    {
+      "name": "Optimal Route (GET Dallas -> Chicago)",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/api/v1/route/?start=Dallas,%20TX&finish=Chicago,%20IL"
+      }
+    },
+    {
+      "name": "Map Preview (HTML)",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/api/v1/route/map/?start=New%20York,%20NY&finish=Los%20Angeles,%20CA"
+      }
+    },
+    {
+      "name": "Validation Error (400)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"start\": \"New York, NY\"\n}"
+        },
+        "url": "{{base_url}}/api/v1/route/"
+      }
+    }
+  ]
+}

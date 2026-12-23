@@ -189,7 +189,8 @@ def test_route_map_preview_headers_and_upstream_error_mapping(monkeypatch):
     html = map_res.content.decode("utf-8")
     assert "tile.openstreetmap.org" in html
     assert "<script>A</script>" not in html
-    assert "\\u003cscript\\u003e" in html
+    assert 'id="route-data"' in html
+    assert "\\u003cscript\\u003e" in html.lower()
 
     def _distinct_geocode(query):
         if query == "A":

@@ -6,6 +6,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.cache import cache
 
+from routing.services.city_data import clean_text
 from routing.services.fuel_optimizer import FuelOptimizationError, optimize_fuel_stops
 from routing.services.geocoder import GeocodingError, geocode_location
 from routing.services.osrm_client import OSRMRoutingError, fetch_route
@@ -33,7 +34,7 @@ def _build_cache_key(
     radius_miles: float,
 ) -> str:
     raw = (
-        f"{start.strip().lower()}|{finish.strip().lower()}|"
+        f"{clean_text(start).lower()}|{clean_text(finish).lower()}|"
         f"full={int(start_full)}|geom={int(full_geometry)}|"
         f"range={max_range_miles}|mpg={mpg}|radius={radius_miles}"
     )
@@ -45,11 +46,7 @@ def _thin_coordinates(
     coords_lon_lat: list[tuple[float, float]],
     max_points: int = DEFAULT_MAP_MAX_POINTS,
 ) -> list[list[float]]:
-    """
-    Uniformly thin dense OSRM geometries for compact GeoJSON map payloads
-    (keeping exact start and finish points). Full resolution is always used
-    during corridor matching and mile-marker calculations.
-    """
+    """Uniformly subsample route geometry for display while keeping start and finish intact."""
     n = len(coords_lon_lat)
     if n <= max_points:
         return [[round(lon, 5), round(lat, 5)] for lon, lat in coords_lon_lat]
@@ -166,7 +163,7 @@ def build_optimal_fuel_route(
             "external_api_calls": 0,
             "elapsed_ms": elapsed_ms,
         }
-        logger.info("Route cache HIT: '%s' -> '%s' | %.2f ms | calls=0", start, finish, elapsed_ms)
+        logger.info("Route cache hit: %r -> %r | %.2f ms", start, finish, elapsed_ms)
         return result
 
     try:
@@ -176,7 +173,6 @@ def build_optimal_fuel_route(
         raise RouteServiceError(str(exc), status_code=exc.status_code) from exc
 
     external_calls = origin.external_calls + destination.external_calls
-
     same_coords = (
         abs(origin.lat - destination.lat) < 1e-6
         and abs(origin.lon - destination.lon) < 1e-6
@@ -245,7 +241,11 @@ def build_optimal_fuel_route(
         )
 
     avg_price = (
-        float((plan.total_cost_usd / Decimal(str(plan.total_gallons_purchased))).quantize(Decimal("0.0001")))
+        float(
+            (plan.total_cost_usd / Decimal(str(plan.total_gallons_purchased))).quantize(
+                Decimal("0.0001")
+            )
+        )
         if plan.total_gallons_purchased > 0
         else 0.0
     )
@@ -285,7 +285,7 @@ def build_optimal_fuel_route(
                 "tank_capacity_gallons": round(max_range_miles / mpg, 2),
                 "search_radius_miles": radius_miles,
                 "start_full": start_full,
-                "pricing_model": "Exact continuous partial-fill minimum cost (zero stop penalty)",
+                "pricing_model": "Continuous partial-fill minimum cost (zero stop penalty)",
             },
         },
         "fuel_stops": stops_payload,
@@ -310,7 +310,7 @@ def build_optimal_fuel_route(
 
     cache.set(cache_key, payload)
     logger.info(
-        "Route cache MISS: '%s' -> '%s' | %.1f mi | %d stops | $%.2f | %.1f ms | calls=%d",
+        "Route cache miss: %r -> %r | %.1f mi | %d stops | $%.2f | %.1f ms | calls=%d",
         start,
         finish,
         plan.total_distance_miles,

@@ -1,37 +1,42 @@
 # Fuel Route API
 
-A Django REST Framework backend that computes a US driving route between two locations and returns the minimum-cost refueling plan under a 500-mile range and 10 MPG vehicle model.
+Django REST Framework service that computes a US driving route between two locations and returns the minimum-cost refueling plan for a vehicle with a 500-mile range and 10 MPG fuel economy.
 
-## Architecture Highlights
+## Design Overview
 
-- **1 external call for typical US city pairs:** `City, ST` inputs resolve offline against `data/us_cities_coords.csv` (0 external calls). Routing uses a single pooled OSRM request (`overview=full&geometries=geojson&steps=false`), with Nominatim fallback only for street addresses or unmatched locations.
-- **Fast corridor search (`routing/services/spatial_index.py`):** Loads the 6,166 geocoded stations once into a pure-Python `0.5° × 0.5°` lat/lon grid (~83 ms build) and simplifies dense OSRM polylines into ~15-mile segments for tangent-plane projection (~41 ms for the 2,809.3-mile NY → LA corridor vs. ~219M naive point-to-vertex checks).
-- **Exact minimum-cost optimizer (`routing/services/fuel_optimizer.py`):** Uses an O(n) monotonic stack to find the next strictly cheaper station within 500 miles, buying partial fills when cheaper fuel lies ahead and filling up otherwise (0.75 ms on 640 corridor stations).
-- **Compact responses & caching (`routing/services/route_service.py`):** Runs corridor matching on the full OSRM geometry, thins the returned GeoJSON `LineString` to at most 1,200 points by default (pass `full_geometry=true` for raw vertices), and caches responses in `LocMemCache` (swappable to Redis).
+- **External API calls:** Standard `City, ST` inputs resolve offline against `data/us_cities_coords.csv`, so a typical route makes one pooled request to OSRM (`overview=full&geometries=geojson&steps=false`). Street addresses or unmatched cities fall back to Nominatim (with short negative caching for misses) and are cached in Django's cache.
+- **Corridor search (`routing/services/spatial_index.py`):** Loads the 6,166 geocoded stations once into an in-memory `0.5° × 0.5°` lat/lon grid (~83 ms warm-up), simplifies the OSRM polyline to ~15-mile segments, and projects nearby bucket candidates onto each segment (~41 ms for the 2,809.3-mile NY to LA route).
+- **Fuel optimization (`routing/services/fuel_optimizer.py`):** Uses a monotonic stack to find the next strictly cheaper station within 500 miles in `O(n)` time (0.75 ms on 640 corridor stations). It buys partial fills when a cheaper station is reachable ahead and fills up otherwise.
+- **Response size & caching (`routing/services/route_service.py`):** Corridor matching always uses the full OSRM vertex list, while the returned GeoJSON `LineString` is thinned to at most 1,200 points by default (pass `full_geometry=true` for raw coordinates). Repeated requests with normalized whitespace hit `LocMemCache` with `0` external calls.
+- **Hardening:** Strict input sanitization (control characters rejected, numeric env/coordinate/price bounds checked for `NaN`/`inf`), database `CheckConstraint`s for positive prices and valid paired coordinates, per-IP rate limiting (`ROUTE_RATE_LIMIT`, default `60/min`) on route and map endpoints, normalized JSON error payloads, and `json_script` serialization in the map template.
 
-## Setup
+## Local Setup
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env  # optional overrides
+cp .env.example .env  # optional local overrides
 python manage.py migrate
 python manage.py load_fuel_stations
 python manage.py runserver
 ```
 
-Run the offline test suite (`30 passed` with mocked external calls):
+Run the test suite (external calls mocked, no internet required):
 
 ```bash
 pytest -v
 ```
 
+A Postman collection is included at `docs/fuel-route-api.postman_collection.json`.
+
 ## Endpoints
 
-- `GET /api/v1/health/` — reports DB readiness, total stations (`6,626`), and geocoded count (`6,166`).
-- `POST /api/v1/route/` (and `GET` with query params) — returns route details, fuel cost summary, ordered fuel stops, GeoJSON `FeatureCollection`, and cache/API call telemetry.
-- `GET /api/v1/route/map/?start=New%20York,%20NY&finish=Los%20Angeles,%20CA` — interactive Leaflet + OpenStreetMap preview.
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/api/v1/health/` | DB readiness, total stations (`6,626`), geocoded count (`6,166`), exempt from throttling |
+| `POST` / `GET` | `/api/v1/route/` | Route details, fuel summary, ordered stops, GeoJSON `FeatureCollection`, telemetry |
+| `GET` | `/api/v1/route/map/?start=...&finish=...` | Leaflet + OpenStreetMap preview of the route and stops |
 
 ```bash
 curl -X POST [http://127.0.0.1:8000/api/v1/route/](http://127.0.0.1:8000/api/v1/route/) \
@@ -39,23 +44,52 @@ curl -X POST [http://127.0.0.1:8000/api/v1/route/](http://127.0.0.1:8000/api/v1/
   -d '{"start":"New York, NY","finish":"Los Angeles, CA"}'
 ```
 
-## Sample Result (NY → LA)
+### Sample Response (Trimmed, NY → LA)
 
-- Distance: `2,809.3 mi` (`~50.2 hrs`)
-- Fuel consumed: `280.93 gal` (`10 MPG`) | Fuel purchased: `230.93 gal` (full `50 gal` starting tank)
-- Optimal cost: `$696.62` (`$3.0165/gal` weighted average across `17` stops — about `$111.40` below the `$3.499/gal` CSV mean)
-- External API calls: `1` on cache miss, `0` on cache hit
+```json
+{
+  "route": {
+    "start": { "query": "New York, NY", "resolved_name": "New York, NY", "geocoding_source": "local_city_index" },
+    "finish": { "query": "Los Angeles, CA", "resolved_name": "Los Angeles, CA", "geocoding_source": "local_city_index" },
+    "total_distance_miles": 2809.3,
+    "estimated_duration_hours": 50.2
+  },
+  "fuel_summary": {
+    "total_fuel_cost_usd": 696.62,
+    "total_gallons_consumed": 280.93,
+    "starting_fuel_gallons": 50.0,
+    "total_gallons_purchased": 230.93,
+    "remaining_fuel_gallons": 0.0,
+    "weighted_avg_price_per_gallon": 3.0165,
+    "stop_count": 17
+  },
+  "fuel_stops": [
+    {
+      "stop_number": 1,
+      "name": "SHEETZ #639",
+      "city": "Youngstown",
+      "state": "OH",
+      "mile_marker": 393.2,
+      "price_per_gallon": 3.059,
+      "gallons_purchased": 5.86,
+      "cost_usd": 17.91
+    }
+  ],
+  "map": { "type": "FeatureCollection", "features": ["..."] },
+  "meta": { "cache_hit": false, "external_api_calls": 1, "corridor_candidates_evaluated": 640 }
+}
+```
 
-## Data Cleaning & Assumptions
+## Data Cleaning & Trade-offs
 
-- Raw CSV (`data/fuel-prices-for-be-assessment.csv`): `8,151` rows → `620` non-US rows removed → deduplicated by `OPIS Truckstop ID` keeping the lowest retail price (`330` lower-price replacements, `575` higher/equal ignored) → `6,626` unique US stations.
-- Offline geocoding matches `6,166 / 6,626` stations (`93.06%`) via city centroids (`460` unresolved across `335` unincorporated/neighborhood names). A backfill job using Census Gazetteer or rate-limited Nominatim can cover the remaining ~7%.
-- **Starting tank:** Defaults to `start_full=true` (pass `start_full=false` to model an empty start).
-- **Zero stop penalty tradeoff:** Exact continuous pricing triggers small top-ups along rising price corridors (e.g., `0.22 gal` in Watkins, CO). Skipping the 6 micro-stops under `2.5 gal` cuts NY → LA from `17` stops to `11` for about `$0.33` extra; a configurable `min_fill_gallons` constraint is a natural production follow-up.
-- **Scaling path:** Swap `LocMemCache` → Redis and `StationSpatialIndex` → PostGIS `ST_DWithin` (GiST index) when scaling beyond a single worker or larger station datasets.
+- **CSV cleaning (`load_fuel_stations`):** `8,151` rows read → `620` non-US rows skipped → deduplicated by `OPIS Truckstop ID` keeping the lowest retail price (`330` lower-price replacements, `575` higher/equal ignored) → `6,626` unique US stations.
+- **Coordinate coverage:** Offline city-centroid matching resolves `6,166 / 6,626` stations (`93.06%`), `460` remain unresolved across `335` unincorporated places or neighborhoods. An offline backfill job (Census Gazetteer or rate-limited Nominatim) could close the remaining ~7%.
+- **Starting tank:** Defaults to `start_full=true` (pass `start_full=false` to model starting empty).
+- **Zero stop penalty:** Exact continuous optimization inserts small top-ups along rising price corridors (for example, `0.22 gal` in Watkins, CO). Skipping the 6 stops under `2.5 gal` drops NY → LA from `17` stops to `11` for about `$0.33` extra, adding a `min_fill_gallons` parameter is the natural next step for real fleet dispatch.
+- **Scaling path:** Replace `LocMemCache` with Redis (needed for shared cache and throttle counters across multiple workers), swap `StationSpatialIndex` for PostGIS `ST_DWithin` with a GiST index on larger datasets, and run a self-hosted OSRM instance instead of the public demo server.
 
 ## Attribution
 
 - US city coordinates: [SimpleMaps US Cities Database (Basic)](https://simplemaps.com/data/us-cities)
-- Routing geometry: Public [OSRM](https://project-osrm.org/) demo server
+- Routing engine: Public [OSRM](https://project-osrm.org/) demo server
 - Map tiles: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (via Leaflet)

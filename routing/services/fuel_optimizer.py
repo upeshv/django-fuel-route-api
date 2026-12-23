@@ -1,6 +1,7 @@
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Sequence
 
 from routing.services.spatial_index import IndexedStation, RouteCandidate
 
@@ -47,28 +48,31 @@ def optimize_fuel_stops(
     start_full: bool = True,
 ) -> FuelPlan:
     """
-    Exact minimum-cost refueling plan under the continuous partial-fill model.
+    Minimum-cost refueling plan under a continuous partial-fill model.
 
-    Uses an O(n) monotonic stack to find the next strictly cheaper station ahead.
-    - If a cheaper station is reachable within max_range_miles, buy only enough
-      fuel to arrive there empty (buying 0 skips the stop automatically).
-    - Else if the finish is within max_range_miles, buy only enough to finish.
-    - Else fill the tank completely to capacity.
-
-    Note: Individual stop costs are rounded to $0.01 for display, while
-    total_cost_usd rounds the sum of exact unrounded line costs (so stop sums
-    may occasionally differ from total_cost_usd by $0.01 due to rounding).
+    Stop costs are rounded individually to $0.01; total_cost_usd rounds the sum
+    of unrounded line costs, so displayed sums can occasionally differ by $0.01.
     """
-    if total_distance_miles < 0:
-        raise FuelOptimizationError("Route distance cannot be negative.")
-    if max_range_miles <= 0 or mpg <= 0:
-        raise FuelOptimizationError("Vehicle range and MPG must be positive.")
+    if not math.isfinite(total_distance_miles) or total_distance_miles < 0:
+        raise FuelOptimizationError("Route distance must be a non-negative finite number.")
+    if (
+        not math.isfinite(max_range_miles)
+        or max_range_miles <= 0
+        or not math.isfinite(mpg)
+        or mpg <= 0
+    ):
+        raise FuelOptimizationError("Vehicle range and MPG must be positive finite numbers.")
+
+    for cand in candidates:
+        if not math.isfinite(cand.mile_marker):
+            raise FuelOptimizationError("Candidate mile marker must be finite.")
+        if not cand.station.retail_price.is_finite() or cand.station.retail_price <= 0:
+            raise FuelOptimizationError("Station retail price must be a positive finite decimal.")
 
     tank_capacity = max_range_miles / mpg
     starting_fuel = tank_capacity if start_full else 0.0
     total_consumed = total_distance_miles / mpg
 
-    # Keep candidates within [0, total_distance_miles] and sort along route
     filtered = sorted(
         (c for c in candidates if -EPS <= c.mile_marker <= total_distance_miles + EPS),
         key=lambda c: (
@@ -78,7 +82,6 @@ def optimize_fuel_stops(
         ),
     )
 
-    # Collapse stations sitting at the exact same mile marker to the cheapest one
     stations: list[RouteCandidate] = []
     for cand in filtered:
         clamped_mile = max(0.0, min(total_distance_miles, cand.mile_marker))
@@ -97,7 +100,6 @@ def optimize_fuel_stops(
         else:
             stations.append(norm)
 
-    # Fast path: starting tank already reaches the destination with 0 stops
     if total_distance_miles <= starting_fuel * mpg + EPS:
         return FuelPlan(
             stops=[],
@@ -125,7 +127,7 @@ def optimize_fuel_stops(
             status_code=422,
         )
 
-    # O(n) monotonic stack: index of next strictly cheaper station for every i
+    # Monotonic stack: index of the next strictly cheaper station ahead.
     next_cheaper: list[int | None] = [None] * n
     stack: list[int] = []
     for idx in range(n - 1, -1, -1):
@@ -136,7 +138,6 @@ def optimize_fuel_stops(
             next_cheaper[idx] = stack[-1]
         stack.append(idx)
 
-    # Walk stations strictly in route order; record only stops where we buy fuel
     fuel = starting_fuel
     pos = 0.0
     stops: list[FuelStop] = []
@@ -198,7 +199,6 @@ def optimize_fuel_stops(
             total_purchased += buy
             total_cost_exact += exact_cost
 
-    # Final leg to finish
     fuel -= (total_distance_miles - pos) / mpg
     if fuel < -EPS:
         raise FuelOptimizationError(

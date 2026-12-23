@@ -1,9 +1,9 @@
 import logging
 import math
 import threading
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +16,6 @@ _index_cache: "StationSpatialIndex | None" = None
 
 @dataclass(frozen=True)
 class IndexedStation:
-    """Lightweight read-only station record stored in the in-memory grid."""
     opis_id: int
     name: str
     address: str
@@ -29,14 +28,12 @@ class IndexedStation:
 
 @dataclass(frozen=True)
 class RouteCandidate:
-    """A station within the route corridor, placed at its closest mile marker."""
     station: IndexedStation
     mile_marker: float
     distance_from_route_miles: float
 
 
 def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Great-circle distance between two (lat, lon) points in miles."""
     lat1_r, lat2_r = math.radians(lat1), math.radians(lat2)
     d_lat = lat2_r - lat1_r
     d_lon = math.radians(lon2 - lon1)
@@ -55,10 +52,7 @@ def project_point_to_segment_miles(
     b_lat: float,
     b_lon: float,
 ) -> tuple[float, float]:
-    """
-    Project point P onto segment A->B using local tangent-plane coordinates.
-    Returns (distance_miles, t) where t in [0, 1] is the fraction along A->B.
-    """
+    """Project P onto segment A->B using a local tangent plane; returns (miles, t in [0, 1])."""
     ref_lat_r = math.radians((a_lat + b_lat) * 0.5)
     miles_per_deg_lon = MILES_PER_DEG_LAT * math.cos(ref_lat_r)
 
@@ -76,12 +70,11 @@ def project_point_to_segment_miles(
 
 
 class StationSpatialIndex:
-    """
-    Pure-Python 0.5° lat/lon grid-bucket index for fast corridor lookups.
-    Avoids PostGIS/GDAL setup overhead while querying ~6k stations in milliseconds.
-    """
+    """In-memory lat/lon grid bucket index for corridor queries without PostGIS."""
 
     def __init__(self, stations: Iterable[IndexedStation], cell_size_deg: float = 0.5) -> None:
+        if not math.isfinite(cell_size_deg) or cell_size_deg <= 0:
+            raise ValueError("cell_size_deg must be a positive finite number.")
         self.cell_size_deg = cell_size_deg
         self._grid: dict[tuple[int, int], list[IndexedStation]] = {}
         self.station_count = 0
@@ -104,23 +97,20 @@ class StationSpatialIndex:
         radius_miles: float,
         *,
         poleward_abs_lat: float | None = None,
-    ) -> list[tuple[int, int]]:
+    ) -> Iterator[tuple[int, int]]:
         cell_lat_miles = MILES_PER_DEG_LAT * self.cell_size_deg
         lat_span = max(1, math.ceil(radius_miles / cell_lat_miles))
 
-        # Use the highest |lat| on the segment so east-west longitude span stays
-        # conservative even near the northern US border (~49°N).
+        # Use the segment's highest |lat| so longitude span stays conservative near ~49°N.
         ref_abs_lat = abs(lat) if poleward_abs_lat is None else poleward_abs_lat
         cos_lat = max(0.1, abs(math.cos(math.radians(ref_abs_lat))))
         cell_lon_miles = MILES_PER_DEG_LAT * cos_lat * self.cell_size_deg
         lon_span = max(1, math.ceil(radius_miles / cell_lon_miles))
 
         base_lat, base_lon = self._cell_for(lat, lon)
-        return [
-            (base_lat + d_lat, base_lon + d_lon)
-            for d_lat in range(-lat_span, lat_span + 1)
-            for d_lon in range(-lon_span, lon_span + 1)
-        ]
+        for d_lat in range(-lat_span, lat_span + 1):
+            for d_lon in range(-lon_span, lon_span + 1):
+                yield (base_lat + d_lat, base_lon + d_lon)
 
     def find_stations_along_route(
         self,
@@ -128,15 +118,14 @@ class StationSpatialIndex:
         max_distance_miles: float = 25.0,
         sample_interval_miles: float = 15.0,
     ) -> list[RouteCandidate]:
-        """
-        Return stations within max_distance_miles of a GeoJSON (lon, lat) route,
-        deduplicated by OPIS ID (keeping closest approach) and sorted by mile marker.
-        """
+        if not math.isfinite(max_distance_miles) or max_distance_miles < 0:
+            raise ValueError("max_distance_miles must be a non-negative finite number.")
+        if not math.isfinite(sample_interval_miles) or sample_interval_miles <= 0:
+            raise ValueError("sample_interval_miles must be a positive finite number.")
         if len(coordinates_lon_lat) < 2 or self.station_count == 0:
             return []
 
-        # 1. Simplify dense OSRM polyline into ~sample_interval_miles waypoints
-        sampled: list[tuple[float, float, float]] = []  # (lat, lon, cumulative_miles)
+        sampled: list[tuple[float, float, float]] = []
         prev_lon, prev_lat = coordinates_lon_lat[0]
         cum_miles = 0.0
         last_sampled_mile = 0.0
@@ -153,7 +142,6 @@ class StationSpatialIndex:
         if sampled[-1][0] != final_lat or sampled[-1][1] != final_lon:
             sampled.append((final_lat, final_lon, cum_miles))
 
-        # 2. Query nearby grid buckets for each macro segment and project stations
         best_by_opis: dict[int, RouteCandidate] = {}
 
         for idx in range(len(sampled) - 1):
@@ -198,7 +186,6 @@ class StationSpatialIndex:
 
 
 def get_spatial_index() -> StationSpatialIndex:
-    """Lazily build and cache the spatial index from geocoded DB rows (thread-safe)."""
     global _index_cache
     if _index_cache is not None:
         return _index_cache
@@ -209,6 +196,7 @@ def get_spatial_index() -> StationSpatialIndex:
 
         from routing.models import FuelStation
 
+        # Use values_list to avoid instantiating full ORM models during warm-up.
         rows = FuelStation.objects.filter(
             latitude__isnull=False,
             longitude__isnull=False,
@@ -222,20 +210,19 @@ def get_spatial_index() -> StationSpatialIndex:
             "latitude",
             "longitude",
         )
-        stations = [IndexedStation(*row) for row in rows]
-        index = StationSpatialIndex(stations)
+        index = StationSpatialIndex(IndexedStation(*row) for row in rows)
 
         if index.station_count == 0:
-            logger.warning("No geocoded fuel stations found in DB; spatial index not cached.")
+            # Skip caching so a pre-seed request does not lock an empty index in memory.
+            logger.warning("No geocoded fuel stations in DB; spatial index not cached.")
             return index
 
         _index_cache = index
-        logger.info("Built in-memory spatial index with %s stations", f"{index.station_count:,}")
+        logger.info("Built spatial index with %s stations", f"{index.station_count:,}")
         return index
 
 
 def reset_spatial_index() -> None:
-    """Clear the cached spatial index (used in unit tests or after re-seeding)."""
     global _index_cache
     with _index_lock:
         _index_cache = None
